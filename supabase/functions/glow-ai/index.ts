@@ -183,25 +183,82 @@ Deno.serve(async (req: Request) => {
       ...recent,
     ];
 
-    const openaiResponse = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${openaiKey}`,
-      },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: payloadMessages,
-        max_tokens: 600,
-        temperature: 0.7,
-      }),
-    });
+    // Try gpt-4o-mini first, fall back to gpt-3.5-turbo if the model is unavailable
+    // (e.g. the API key's org doesn't have access to gpt-4o-mini).
+    const models = ["gpt-4o-mini", "gpt-3.5-turbo"];
+    let openaiResponse: Response | null = null;
+    let lastErrorDetail = "";
 
-    if (!openaiResponse.ok) {
-      const errText = await openaiResponse.text().catch(() => "");
-      console.error("OpenAI error:", openaiResponse.status, errText);
+    for (const model of models) {
+      // 25-second timeout per OpenAI request to avoid edge function wall-clock limits.
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      try {
+        openaiResponse = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${openaiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: payloadMessages,
+            max_tokens: 600,
+            temperature: 0.7,
+          }),
+          signal: controller.signal,
+        });
+      } catch (fetchErr) {
+        clearTimeout(timeoutId);
+        console.error(`OpenAI fetch error (${model}):`, fetchErr);
+        lastErrorDetail = fetchErr instanceof Error ? fetchErr.message : "fetch failed";
+        // Network error or timeout — try next model only if it was a timeout.
+        if (fetchErr instanceof DOMException && fetchErr.name === "AbortError") continue;
+        break;
+      }
+      clearTimeout(timeoutId);
+
+      if (openaiResponse.ok) break;
+
+      // Capture the error detail for the user-facing message.
+      const errBody = await openaiResponse.text().catch(() => "");
+      console.error(`OpenAI error (${model}):`, openaiResponse.status, errBody);
+      lastErrorDetail = errBody;
+
+      // If it's a model-not-found or access error, try the next model.
+      // For other errors (auth, rate limit), there's no point retrying.
+      if (openaiResponse.status !== 404 && openaiResponse.status !== 400) break;
+    }
+
+    if (!openaiResponse || !openaiResponse.ok) {
+      const status = openaiResponse?.status ?? 0;
+      let userMessage: string;
+
+      // Parse OpenAI error body for a clean message (without leaking the key).
+      try {
+        const parsed = JSON.parse(lastErrorDetail);
+        const apiMsg = parsed?.error?.message || parsed?.error?.code || parsed?.message;
+        if (apiMsg) {
+          userMessage = `Glow AI kon niet antwoorden (OpenAI ${status}): ${apiMsg}`;
+        } else {
+          userMessage = `Glow AI kon niet antwoorden (OpenAI ${status}). Probeer het opnieuw.`;
+        }
+      } catch {
+        if (status === 401) {
+          userMessage = "De OpenAI API-sleutel is ongeldig of verlopen. Controleer de OPENAI_API_KEY secret in Supabase.";
+        } else if (status === 429) {
+          userMessage = "Glow AI heeft even rust nodig — te veel verzoeken. Probeer het over een minuut opnieuw.";
+        } else if (status === 404) {
+          userMessage = "Het AI-model is niet beschikbaar voor deze API-sleutel. Controleer je OpenAI-account.";
+        } else if (status === 0) {
+          userMessage = "Kon geen verbinding maken met de OpenAI-server. Controleer je internetverbinding.";
+        } else {
+          userMessage = `Glow AI kon niet antwoorden (OpenAI ${status}). Probeer het opnieuw.`;
+        }
+      }
+
       return new Response(
-        JSON.stringify({ error: "Glow AI couldn't respond right now. Please try again in a moment." }),
+        JSON.stringify({ error: userMessage }),
         { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -211,7 +268,7 @@ Deno.serve(async (req: Request) => {
 
     if (!reply || typeof reply !== "string") {
       return new Response(
-        JSON.stringify({ error: "Glow AI returned an empty response. Try rephrasing your message." }),
+        JSON.stringify({ error: "Glow AI gaf een lege reactie terug. Probeer je bericht anders te formuleren." }),
         { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -241,8 +298,9 @@ Deno.serve(async (req: Request) => {
     );
   } catch (err) {
     console.error("glow-ai error:", err);
+    const errMsg = err instanceof Error ? err.message : "Onbekende fout";
     return new Response(
-      JSON.stringify({ error: "Something went wrong. Please try again." }),
+      JSON.stringify({ error: `Er ging iets mis bij Glow AI: ${errMsg}. Probeer het opnieuw.` }),
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   }

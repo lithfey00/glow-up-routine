@@ -114,7 +114,9 @@ export function GlowAI() {
       });
 
       if (!response.ok) {
-        throw new Error(`Request failed (${response.status})`);
+        const errBody = await response.json().catch(() => null);
+        const errMsg = (errBody && typeof errBody.error === 'string') ? errBody.error : `Request failed (${response.status})`;
+        throw new Error(errMsg);
       }
 
       const data = await response.json();
