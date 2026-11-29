@@ -91,6 +91,7 @@ export function GlowAI() {
         glowPoints: userStats?.glow_points,
         totalCompleted: userStats?.total_completed,
         todayCompleted: completedToday.size,
+        buddyStage: undefined as string | undefined,
         buddyXp,
       };
 
@@ -107,6 +108,8 @@ export function GlowAI() {
           })),
           user_id: sessionId,
           context,
+          language: 'nl',
+          allowPersonalData: true,
         }),
       });
 

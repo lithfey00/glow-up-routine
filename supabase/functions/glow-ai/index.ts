@@ -11,20 +11,71 @@ interface ChatMessage {
   content: string;
 }
 
+interface RequestContext {
+  focus?: string;
+  timeBudget?: number;
+  level?: number;
+  streak?: number;
+  glowPoints?: number;
+  totalCompleted?: number;
+  todayCompleted?: number;
+  buddyStage?: string;
+}
+
 interface RequestBody {
   messages: ChatMessage[];
   user_id: string;
-  context?: {
-    focus?: string;
-    timeBudget?: number;
-    level?: number;
-    streak?: number;
-    glowPoints?: number;
-    totalCompleted?: number;
-    todayCompleted?: number;
-    buddyStage?: string;
-  };
+  context?: RequestContext;
   language?: "nl" | "en";
+  allowPersonalData?: boolean;
+}
+
+interface UserStatsRow {
+  level: number | null;
+  current_streak: number | null;
+  total_completed: number | null;
+  glow_points: number | null;
+}
+
+interface MascotRow {
+  evolution_stage: string | null;
+  buddy_xp: number | null;
+}
+
+/** Fetches the user's profile, stats, mascot stage, and today's completion count
+ *  from Supabase. Only called when the user has granted permission via allowPersonalData. */
+async function fetchUserContext(
+  supabase: ReturnType<typeof createClient>,
+  userId: string,
+): Promise<RequestContext | null> {
+  try {
+    const [stats, mascot, progressToday] = await Promise.all([
+      supabase.from("user_stats").select("level, current_streak, total_completed, glow_points").eq("user_id", userId).maybeSingle(),
+      supabase.from("mascot_state").select("evolution_stage, buddy_xp").eq("user_id", userId).maybeSingle(),
+      supabase.from("user_progress").select("id, completed_at").eq("user_id", userId),
+    ]);
+
+    // We intentionally ignore individual query errors here — any partial data still
+    // improves personalization, and a total failure just means no context is added.
+    const statsRow = (stats.data || null) as UserStatsRow | null;
+    const mascotRow = (mascot.data || null) as MascotRow | null;
+
+    const todayStr = new Date().toISOString().split("T")[0];
+    const todayCount = ((progressToday.data || []) as { completed_at: string }[])
+      .filter((p) => p.completed_at && p.completed_at.startsWith(todayStr))
+      .length;
+
+    return {
+      level: statsRow?.level ?? undefined,
+      streak: statsRow?.current_streak ?? undefined,
+      glowPoints: statsRow?.glow_points ?? undefined,
+      totalCompleted: statsRow?.total_completed ?? undefined,
+      todayCompleted: todayCount,
+      buddyStage: mascotRow?.evolution_stage ?? undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 const SYSTEM_PROMPT = `You are Glow AI, the personal glow-up companion inside the "Glow Up Routine" app.
@@ -61,7 +112,7 @@ Deno.serve(async (req: Request) => {
 
   try {
     const body = await req.json() as RequestBody;
-    const { messages, user_id, context, language } = body;
+    const { messages, user_id, context, language, allowPersonalData } = body;
 
     if (!user_id || typeof user_id !== "string") {
       return new Response(
@@ -85,19 +136,40 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    // Determine language: explicit param, otherwise default to Dutch.
+    const detectedLanguage = language ?? "nl";
+
+    // When the user has granted permission, enrich the context with live data
+    // from Supabase (server-side). Client-supplied context is merged in as a fallback.
+    let effectiveContext: RequestContext | undefined = context;
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+
+    if (allowPersonalData && supabaseUrl && serviceRoleKey) {
+      const adminClient = createClient(supabaseUrl, serviceRoleKey);
+      const serverContext = await fetchUserContext(adminClient, user_id);
+      if (serverContext) {
+        effectiveContext = {
+          ...context,
+          ...serverContext,
+        };
+      }
+    }
+
     // Build the system prompt with optional personalization context.
     let systemContent = SYSTEM_PROMPT;
-    if (context) {
+    systemContent += `\n\nDefault reply language: ${detectedLanguage === "nl" ? "Dutch (Nederlands)" : "English"}. If the user writes in the other language, switch to match them.`;
+
+    if (effectiveContext) {
       const ctxParts: string[] = [];
-      if (context.focus) ctxParts.push(`Primary focus: ${context.focus}`);
-      if (context.timeBudget) ctxParts.push(`Daily time budget: ${context.timeBudget} minutes`);
-      if (context.level) ctxParts.push(`Current level: ${context.level}`);
-      if (context.streak !== undefined) ctxParts.push(`Current streak: ${context.streak} days`);
-      if (context.glowPoints !== undefined) ctxParts.push(`Glow points: ${context.glowPoints}`);
-      if (context.totalCompleted !== undefined) ctxParts.push(`Total challenges completed: ${context.totalCompleted}`);
-      if (context.todayCompleted !== undefined) ctxParts.push(`Completed today: ${context.todayCompleted}`);
-      if (context.buddyStage) ctxParts.push(`Buddy evolution stage: ${context.buddyStage}`);
-      if (language) ctxParts.push(`Preferred language: ${language === "nl" ? "Dutch" : "English"}`);
+      if (effectiveContext.focus) ctxParts.push(`Primary focus: ${effectiveContext.focus}`);
+      if (effectiveContext.timeBudget) ctxParts.push(`Daily time budget: ${effectiveContext.timeBudget} minutes`);
+      if (effectiveContext.level) ctxParts.push(`Current level: ${effectiveContext.level}`);
+      if (effectiveContext.streak !== undefined) ctxParts.push(`Current streak: ${effectiveContext.streak} days`);
+      if (effectiveContext.glowPoints !== undefined) ctxParts.push(`Glow points: ${effectiveContext.glowPoints}`);
+      if (effectiveContext.totalCompleted !== undefined) ctxParts.push(`Total challenges completed: ${effectiveContext.totalCompleted}`);
+      if (effectiveContext.todayCompleted !== undefined) ctxParts.push(`Completed today: ${effectiveContext.todayCompleted}`);
+      if (effectiveContext.buddyStage) ctxParts.push(`Buddy evolution stage: ${effectiveContext.buddyStage}`);
 
       if (ctxParts.length) {
         systemContent += `\n\n--- User context (use to personalize, do not dump raw) ---\n${ctxParts.join("\n")}`;
@@ -145,21 +217,21 @@ Deno.serve(async (req: Request) => {
     }
 
     // Persist the user message and assistant reply to the database.
-    const supabaseUrl = Deno.env.get("SUPABASE_URL");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (supabaseUrl && serviceRoleKey) {
-      const supabase = createClient(supabaseUrl, serviceRoleKey);
+      const persistClient = createClient(supabaseUrl, serviceRoleKey);
       const lastUserMsg = [...recent].reverse().find((m) => m.role === "user");
-      const rowsToInsert = [];
+      const rowsToInsert: { user_id: string; role: string; content: string }[] = [];
       if (lastUserMsg) {
         rowsToInsert.push({ user_id, role: "user", content: lastUserMsg.content });
       }
       rowsToInsert.push({ user_id, role: "assistant", content: reply });
       // Best-effort insert; failures don't block the response.
-      supabase.from("glow_ai_messages").insert(rowsToInsert).then(
-        (res) => {
-          if (res.error) console.error("Failed to save chat history:", res.error.message);
-        },
+      EdgeRuntime.waitUntil(
+        persistClient.from("glow_ai_messages").insert(rowsToInsert).then(
+          (res) => {
+            if (res.error) console.error("Failed to save chat history:", res.error.message);
+          },
+        ),
       );
     }
 
