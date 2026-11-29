@@ -4,6 +4,7 @@ import { BottomNav, type TabId } from './components/BottomNav';
 import { MobileAppProvider, useMobileApp } from './context/MobileAppContext';
 import { Onboarding } from './components/Onboarding';
 import { CelebrationModal } from './components/CelebrationModal';
+import { GlowAI } from './components/GlowAI';
 
 const HomeScreen = lazy(() => import('./screens/HomeScreen').then(m => ({ default: m.HomeScreen })));
 const ChallengesScreen = lazy(() => import('./screens/ChallengesScreen').then(m => ({ default: m.ChallengesScreen })));
@@ -78,6 +79,8 @@ function MobileShell() {
         <Toast />
         <BottomNav active={tab} onChange={setTab} />
       </div>
+
+      <GlowAI />
 
       {showOnboarding && <Onboarding onComplete={dismissOnboarding} />}
 
