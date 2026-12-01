@@ -99,7 +99,28 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
 
     const failed = [ch, stats, masc, ach, userAch, rew, userRew, progress].some((r) => r.error);
     if (failed) {
-      console.error('Data load failed');
+      // Diagnostic logging: identify exactly which query failed and why.
+      // Only error metadata is logged — never row data or user content.
+      const results: Record<string, typeof ch> = {
+        challenges: ch,
+        user_stats: stats,
+        mascot_state: masc,
+        achievements: ach,
+        user_achievements: userAch,
+        rewards: rew,
+        user_rewards: userRew,
+        user_progress: progress,
+      };
+      for (const [table, result] of Object.entries(results)) {
+        if (result.error) {
+          console.error(`[GlowUp] loadAll(): query failed for table "${table}"`, {
+            message: result.error.message,
+            code: result.error.code,
+            details: result.error.details,
+            hint: result.error.hint,
+          });
+        }
+      }
       setLoadError(true);
       setLoading(false);
       return;
